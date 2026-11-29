@@ -26,6 +26,7 @@ jobs:
       - name: Generate three short free-model performances
         env:
           EPISODE: ${{ inputs.episode }}
+          DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
           FISH_API_KEY: ${{ secrets.FISH_API_KEY }}
           FISH_VOICE_ID: ${{ secrets.FISH_VOICE_ID }}
         run: python scripts/audition_voice.py --episode "src/episodes/$EPISODE" --seconds 7 --out out/auditions

@@ -26,12 +26,14 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 # Fish S2 emotion/style cues (bracket syntax). Subset of the documented 64+; unknown
 # cues are stripped so they are never read aloud.
+DEFAULT_DEEPGRAM_VOICE = "aura-2-apollo-en"
 MODEL_ORDER = ("s2.1-pro-free",)  # Hard free-only policy. Never fall through to paid/legacy.
 VOICE_PIPELINE_VERSION = "directed-free-v3"
 
@@ -90,6 +92,118 @@ def run_ffmpeg_to_wav(src: Path, dst: Path):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+def split_deepgram_chunks(text: str, max_chars: int = 1800) -> list[str]:
+    clean = " ".join(text.split())
+    if not clean:
+        return []
+    if len(clean) <= max_chars:
+        return [clean]
+
+    chunks: list[str] = []
+    current = ""
+
+    def push_current():
+        nonlocal current
+        if current:
+            chunks.append(current)
+            current = ""
+
+    def append_part(part: str):
+        nonlocal current
+        if not part:
+            return
+        if len(part) > max_chars:
+            push_current()
+            for i in range(0, len(part), max_chars):
+                chunks.append(part[i : i + max_chars])
+            return
+        candidate = f"{current} {part}".strip() if current else part
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            push_current()
+            current = part
+
+    for sentence in re.split(r"(?<=[.!?])\s+", clean):
+        if len(sentence) <= max_chars:
+            append_part(sentence)
+        else:
+            for word in sentence.split():
+                append_part(word)
+    push_current()
+    return chunks
+
+
+def synth_deepgram(
+    text: str,
+    out_mp3: Path,
+    api_key: str,
+    voice_model: str = DEFAULT_DEEPGRAM_VOICE,
+) -> tuple[str, str]:
+    """Synthesize narration via Deepgram Aura-2 REST API (/v1/speak) into out_mp3."""
+    clean = strip_cues(text)
+    chunks = split_deepgram_chunks(clean, 1800)
+    if not chunks:
+        raise ValueError("Cannot synthesize empty script with Deepgram")
+
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://api.deepgram.com/v1/speak?model={urllib.parse.quote(voice_model)}&encoding=mp3"
+    headers = {
+        "Authorization": f"Token {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "twk-animated-shorts/2.0",
+    }
+
+    def fetch_chunk(chunk_text: str) -> bytes:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"text": chunk_text}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return resp.read()
+
+    if len(chunks) == 1:
+        out_mp3.write_bytes(fetch_chunk(chunks[0]))
+    else:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            part_paths: list[Path] = []
+            for idx, chunk in enumerate(chunks):
+                part = tmp_root / f"part_{idx:03d}.mp3"
+                part.write_bytes(fetch_chunk(chunk))
+                part_paths.append(part)
+            concat_file = tmp_root / "concat.txt"
+            concat_file.write_text(
+                "\n".join(f"file '{p.as_posix()}'" for p in part_paths),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_file),
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    str(out_mp3),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    print(f"Deepgram Aura-2 synthesized using model={voice_model}", flush=True)
+    return "deepgram", voice_model
 
 
 def synth_fish_audio(text: str, out_mp3: Path, api_key: str, voice_id: str, voice_cfg: dict) -> tuple[str, str]:
@@ -328,12 +442,20 @@ def main():
     words_path = voice_dir / "words.json"
     manifest_path = voice_dir / "voice_manifest.json"
 
+    deepgram_key = os.environ.get("DEEPGRAM_API_KEY", "").strip()
+    deepgram_voice = (
+        os.environ.get("DEEPGRAM_VOICE", "").strip()
+        or str(voice_cfg.get("deepgramVoice") or "").strip()
+        or DEFAULT_DEEPGRAM_VOICE
+    )
     fish_key = os.environ.get("FISH_API_KEY", "").strip()
     fish_voice = os.environ.get("FISH_VOICE_ID", "").strip()
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-    aligner = "groq-whisper" if groq_key else ("edge-tts" if not (fish_key and fish_voice) else "proportional-fallback")
+    has_cloud_tts = bool(deepgram_key or (fish_key and fish_voice))
+    aligner = "groq-whisper" if groq_key else ("edge-tts" if not has_cloud_tts else "proportional-fallback")
 
-    want = script_hash(script, fish_voice or "edge", voice_cfg, aligner)
+    cache_voice = f"deepgram:{deepgram_voice}" if deepgram_key else (fish_voice or "edge")
+    want = script_hash(script, cache_voice, voice_cfg, aligner)
     if not args.force and manifest_path.exists() and wav_path.exists() and words_path.exists():
         try:
             old = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -348,7 +470,26 @@ def main():
         words: list[dict] = []
         provider, model, method, approximate = "unknown", "unknown", "unknown", False
 
-        if fish_key and fish_voice:
+        if deepgram_key:
+            print(f"Using Deepgram Aura-2 TTS ({deepgram_voice})...", flush=True)
+            provider, model = synth_deepgram(script, mp3_path, deepgram_key, deepgram_voice)
+            run_ffmpeg_to_wav(mp3_path, wav_path)
+            if groq_key:
+                print("Aligning word timings with Groq Whisper...", flush=True)
+                for attempt in range(3):
+                    words = align_groq_whisper(mp3_path, groq_key)
+                    (voice_dir / "alignment_raw.json").write_text(json.dumps(words, indent=2))
+                    issues = validate_alignment(script, words, wav_path)
+                    if not issues:
+                        break
+                    print(f"Alignment attempt {attempt+1} rejected: {issues}", flush=True)
+                method = "groq-whisper"
+            else:
+                print("GROQ_API_KEY not set; falling back to APPROXIMATE proportional word timings (not real alignment).", flush=True)
+                words = fallback_even_words(strip_cues(script), wav_path)
+                method = "proportional-fallback"
+                approximate = True
+        elif fish_key and fish_voice:
             print("Using Fish Audio TTS...", flush=True)
             provider, model = synth_fish_audio(script, mp3_path, fish_key, fish_voice, voice_cfg)
             run_ffmpeg_to_wav(mp3_path, wav_path)
